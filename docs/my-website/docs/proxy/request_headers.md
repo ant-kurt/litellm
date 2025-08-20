@@ -23,5 +23,23 @@ Special headers that are supported by LiteLLM.
 
 `openai-organization` Optional[str]: The organization to use for the OpenAI API. (currently needs to be enabled via `general_settings::forward_openai_org_id: true`)
 
+## Proxy Transparency
 
+LiteLLM automatically preserves client User-Agent headers and adds Via headers when acting as a proxy, enabling transparent request tracking for the following endpoints:
+
+**When client sends User-Agent header:**
+```http
+# Client request to LiteLLM:
+User-Agent: MyApp/1.0
+
+# LiteLLM forwards to provider with:
+User-Agent: MyApp/1.0
+Via: 1.1 litellm (litellm/1.75.8)
+```
+
+**When no User-Agent header:**
+```http
+# LiteLLM uses default:
+User-Agent: litellm/1.75.8
+```
 

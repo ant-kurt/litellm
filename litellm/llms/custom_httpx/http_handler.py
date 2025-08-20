@@ -32,15 +32,47 @@ try:
 except Exception:
     version = "0.0.0"
 
-headers = {
-    "User-Agent": f"litellm/{version}",
-}
+
+def build_proxy_headers(
+    original_headers: Optional[Dict[str, Any]] = None
+) -> Dict[str, str]:
+    """
+    Build headers with proxy transparency support.
+
+    Preserves original User-Agent and adds Via header when acting as a proxy.
+    Falls back to default LiteLLM User-Agent when no original header exists.
+
+    Args:
+        original_headers: Headers from the original client request
+
+    Returns:
+        Dict containing appropriate User-Agent and Via headers
+    """
+    # Check for original User-Agent (case insensitive)
+    original_ua = None
+    if original_headers:
+        for key, value in original_headers.items():
+            if key.lower() == "user-agent":
+                original_ua = value
+                break
+
+    if original_ua:
+        return {"User-Agent": original_ua, "Via": f"1.1 litellm (litellm/{version})"}
+    else:
+        return {"User-Agent": f"litellm/{version}"}
+
+
+headers = build_proxy_headers()
+
+
 
 # https://www.python-httpx.org/advanced/timeouts
 _DEFAULT_TIMEOUT = httpx.Timeout(timeout=5.0, connect=5.0)
 
 
-def get_ssl_configuration(ssl_verify: Optional[VerifyTypes] = None) -> Union[bool, str, ssl.SSLContext]:
+def get_ssl_configuration(
+    ssl_verify: Optional[VerifyTypes] = None,
+) -> Union[bool, str, ssl.SSLContext]:
     """
     Unified SSL configuration function that handles ssl_context and ssl_verify logic.
 
@@ -59,7 +91,7 @@ def get_ssl_configuration(ssl_verify: Optional[VerifyTypes] = None) -> Union[boo
             - False: Disable SSL verification
             - True: Enable SSL verification
             - str: Path to CA bundle file
-    
+
     Returns:
         Union[bool, str, ssl.SSLContext]: Appropriate SSL configuration
     """
@@ -72,7 +104,9 @@ def get_ssl_configuration(ssl_verify: Optional[VerifyTypes] = None) -> Union[boo
     # Get ssl_verify from environment or litellm settings if not provided
     if ssl_verify is None:
         ssl_verify = os.getenv("SSL_VERIFY", litellm.ssl_verify)
-        ssl_verify_bool = str_to_bool(ssl_verify) if isinstance(ssl_verify, str) else ssl_verify
+        ssl_verify_bool = (
+            str_to_bool(ssl_verify) if isinstance(ssl_verify, str) else ssl_verify
+        )
         if ssl_verify_bool is not None:
             ssl_verify = ssl_verify_bool
 
@@ -89,14 +123,9 @@ def get_ssl_configuration(ssl_verify: Optional[VerifyTypes] = None) -> Union[boo
             cafile = certifi.where()
 
     if ssl_verify is not False:
-        custom_ssl_context = ssl.create_default_context(
-            cafile=cafile
-        )
+        custom_ssl_context = ssl.create_default_context(cafile=cafile)
         # If security level is set, apply it to the SSL context
-        if (
-            ssl_security_level
-            and isinstance(ssl_security_level, str)
-        ):
+        if ssl_security_level and isinstance(ssl_security_level, str):
             # Create a custom SSL context with reduced security level
             custom_ssl_context.set_ciphers(ssl_security_level)
 
@@ -178,6 +207,68 @@ class AsyncHTTPHandler:
             ssl_verify=ssl_verify,
         )
         self.client_alias = client_alias
+        # Cache client headers for performance (avoid dict() copy on every request)
+        self._cached_client_headers = dict(self.client.headers)
+
+    def _extract_original_user_agent(self, headers: Optional[Dict[str, Any]]) -> Optional[str]:
+        """
+        Extract User-Agent from headers (case insensitive).
+        
+        Args:
+            headers: Headers dictionary to search
+            
+        Returns:
+            User-Agent value if found, None otherwise
+        """
+        if not headers:
+            return None
+        
+        for key, value in headers.items():
+            if key.lower() == 'user-agent':
+                return value
+        return None
+
+    def _merge_proxy_headers(self, request_headers: Optional[Dict[str, Any]]) -> Dict[str, str]:
+        """
+        Merge client default headers with proxy-aware headers.
+        
+        Priority: client defaults < proxy transparency < request-specific headers
+        
+        Args:
+            request_headers: Headers provided for this specific request
+            
+        Returns:
+            Merged headers with proxy transparency applied when appropriate
+        """
+        if not request_headers:
+            return dict(self._cached_client_headers)
+
+        # Check if request has original User-Agent (pass-through case)
+        original_ua = self._extract_original_user_agent(request_headers)
+
+        if original_ua and not original_ua.startswith("litellm/"):
+            # Apply proxy transparency - start fresh to avoid User-Agent duplication
+            final_headers = {
+                "User-Agent": original_ua,
+                "Via": f"1.1 litellm (litellm/{version})"
+            }
+            
+            # Add other request headers (excluding user-agent variants to avoid duplication)
+            for key, value in request_headers.items():
+                if key.lower() != 'user-agent':
+                    final_headers[key] = value
+                    
+            # Add non-User-Agent client defaults that aren't already present
+            for key, value in self._cached_client_headers.items():
+                if key.lower() != 'user-agent' and key not in final_headers:
+                    final_headers[key] = value
+                    
+            return final_headers
+        else:
+            # Standard merge - client defaults + request headers (request takes priority)
+            final_headers = dict(self._cached_client_headers)
+            final_headers.update(request_headers)
+            return final_headers
 
     def create_client(
         self,
@@ -241,8 +332,11 @@ class AsyncHTTPHandler:
         params = params or {}
         params.update(HTTPHandler.extract_query_params(url))
 
+        # Apply universal proxy transparency
+        merged_headers = _merge_proxy_headers(dict(self.client.headers), headers)
+        
         response = await self.client.get(
-            url, params=params, headers=headers, follow_redirects=_follow_redirects  # type: ignore
+            url, params=params, headers=merged_headers, follow_redirects=_follow_redirects  # type: ignore
         )
         return response
 
@@ -265,13 +359,16 @@ class AsyncHTTPHandler:
             if timeout is None:
                 timeout = self.timeout
 
+            # Apply universal proxy transparency
+            merged_headers = self._merge_proxy_headers(headers)
+            
             req = self.client.build_request(
                 "POST",
                 url,
                 data=data,  # type: ignore
                 json=json,
                 params=params,
-                headers=headers,
+                headers=merged_headers,
                 timeout=timeout,
                 files=files,
                 content=content,
@@ -339,8 +436,11 @@ class AsyncHTTPHandler:
             if timeout is None:
                 timeout = self.timeout
 
+            # Apply universal proxy transparency
+            merged_headers = self._merge_proxy_headers(headers)
+            
             req = self.client.build_request(
-                "PUT", url, data=data, json=json, params=params, headers=headers, timeout=timeout  # type: ignore
+                "PUT", url, data=data, json=json, params=params, headers=merged_headers, timeout=timeout  # type: ignore
             )
             response = await self.client.send(req)
             response.raise_for_status()
@@ -399,8 +499,11 @@ class AsyncHTTPHandler:
             if timeout is None:
                 timeout = self.timeout
 
+            # Apply universal proxy transparency
+            merged_headers = self._merge_proxy_headers(headers)
+            
             req = self.client.build_request(
-                "PATCH", url, data=data, json=json, params=params, headers=headers, timeout=timeout  # type: ignore
+                "PATCH", url, data=data, json=json, params=params, headers=merged_headers, timeout=timeout  # type: ignore
             )
             response = await self.client.send(req)
             response.raise_for_status()
@@ -458,8 +561,11 @@ class AsyncHTTPHandler:
         try:
             if timeout is None:
                 timeout = self.timeout
+            # Apply universal proxy transparency
+            merged_headers = self._merge_proxy_headers(headers)
+            
             req = self.client.build_request(
-                "DELETE", url, data=data, json=json, params=params, headers=headers, timeout=timeout  # type: ignore
+                "DELETE", url, data=data, json=json, params=params, headers=merged_headers, timeout=timeout  # type: ignore
             )
             response = await self.client.send(req, stream=stream)
             response.raise_for_status()
@@ -586,7 +692,7 @@ class AsyncHTTPHandler:
     ) -> Dict[str, Any]:
         """
         Helper method to get SSL connector initialization arguments for aiohttp TCPConnector.
-        
+
         SSL Configuration Priority:
         1. If ssl_context is provided -> use the custom SSL context
         2. If ssl_verify is False -> disable SSL verification (ssl=False)
@@ -597,14 +703,14 @@ class AsyncHTTPHandler:
         connector_kwargs: Dict[str, Any] = {
             "local_addr": ("0.0.0.0", 0) if litellm.force_ipv4 else None,
         }
-        
+
         if ssl_context is not None:
             # Priority 1: Use the provided custom SSL context
             connector_kwargs["ssl"] = ssl_context
         elif ssl_verify is False:
             # Priority 2: Explicitly disable SSL verification
             connector_kwargs["verify_ssl"] = False
-        
+
         return connector_kwargs
 
     @staticmethod
@@ -690,6 +796,69 @@ class HTTPHandler:
             )
         else:
             self.client = client
+            
+        # Cache client headers for performance (avoid dict() copy on every request)  
+        self._cached_client_headers = dict(self.client.headers)
+
+    def _extract_original_user_agent(self, headers: Optional[Dict[str, Any]]) -> Optional[str]:
+        """
+        Extract User-Agent from headers (case insensitive).
+        
+        Args:
+            headers: Headers dictionary to search
+            
+        Returns:
+            User-Agent value if found, None otherwise
+        """
+        if not headers:
+            return None
+        
+        for key, value in headers.items():
+            if key.lower() == 'user-agent':
+                return value
+        return None
+
+    def _merge_proxy_headers(self, request_headers: Optional[Dict[str, Any]]) -> Dict[str, str]:
+        """
+        Merge client default headers with proxy-aware headers.
+        
+        Priority: client defaults < proxy transparency < request-specific headers
+        
+        Args:
+            request_headers: Headers provided for this specific request
+            
+        Returns:
+            Merged headers with proxy transparency applied when appropriate
+        """
+        if not request_headers:
+            return dict(self._cached_client_headers)
+
+        # Check if request has original User-Agent (pass-through case)
+        original_ua = self._extract_original_user_agent(request_headers)
+
+        if original_ua and not original_ua.startswith("litellm/"):
+            # Apply proxy transparency - start fresh to avoid User-Agent duplication
+            final_headers = {
+                "User-Agent": original_ua,
+                "Via": f"1.1 litellm (litellm/{version})"
+            }
+            
+            # Add other request headers (excluding user-agent variants to avoid duplication)
+            for key, value in request_headers.items():
+                if key.lower() != 'user-agent':
+                    final_headers[key] = value
+                    
+            # Add non-User-Agent client defaults that aren't already present
+            for key, value in self._cached_client_headers.items():
+                if key.lower() != 'user-agent' and key not in final_headers:
+                    final_headers[key] = value
+                    
+            return final_headers
+        else:
+            # Standard merge - client defaults + request headers (request takes priority)
+            final_headers = dict(self._cached_client_headers)
+            final_headers.update(request_headers)
+            return final_headers
 
     def close(self):
         # Close the client when you're done with it
@@ -709,8 +878,11 @@ class HTTPHandler:
         params = params or {}
         params.update(self.extract_query_params(url))
 
+        # Apply universal proxy transparency
+        merged_headers = _merge_proxy_headers(dict(self.client.headers), headers)
+        
         response = self.client.get(
-            url, params=params, headers=headers, follow_redirects=_follow_redirects  # type: ignore
+            url, params=params, headers=merged_headers, follow_redirects=_follow_redirects  # type: ignore
         )
 
         return response
@@ -742,6 +914,9 @@ class HTTPHandler:
         logging_obj: Optional[LiteLLMLoggingObject] = None,
     ):
         try:
+            # Apply universal proxy transparency
+            merged_headers = self._merge_proxy_headers(headers)
+            
             if timeout is not None:
                 req = self.client.build_request(
                     "POST",
@@ -749,14 +924,14 @@ class HTTPHandler:
                     data=data,  # type: ignore
                     json=json,
                     params=params,
-                    headers=headers,
+                    headers=merged_headers,
                     timeout=timeout,
                     files=files,
                     content=content,  # type: ignore
                 )
             else:
                 req = self.client.build_request(
-                    "POST", url, data=data, json=json, params=params, headers=headers, files=files, content=content  # type: ignore
+                    "POST", url, data=data, json=json, params=params, headers=merged_headers, files=files, content=content  # type: ignore
                 )
             response = self.client.send(req, stream=stream)
             response.raise_for_status()
@@ -792,13 +967,16 @@ class HTTPHandler:
         timeout: Optional[Union[float, httpx.Timeout]] = None,
     ):
         try:
+            # Apply universal proxy transparency
+            merged_headers = self._merge_proxy_headers(headers)
+            
             if timeout is not None:
                 req = self.client.build_request(
-                    "PATCH", url, data=data, json=json, params=params, headers=headers, timeout=timeout  # type: ignore
+                    "PATCH", url, data=data, json=json, params=params, headers=merged_headers, timeout=timeout  # type: ignore
                 )
             else:
                 req = self.client.build_request(
-                    "PATCH", url, data=data, json=json, params=params, headers=headers  # type: ignore
+                    "PATCH", url, data=data, json=json, params=params, headers=merged_headers  # type: ignore
                 )
             response = self.client.send(req, stream=stream)
             response.raise_for_status()
@@ -835,13 +1013,16 @@ class HTTPHandler:
         timeout: Optional[Union[float, httpx.Timeout]] = None,
     ):
         try:
+            # Apply universal proxy transparency
+            merged_headers = self._merge_proxy_headers(headers)
+            
             if timeout is not None:
                 req = self.client.build_request(
-                    "PUT", url, data=data, json=json, params=params, headers=headers, timeout=timeout  # type: ignore
+                    "PUT", url, data=data, json=json, params=params, headers=merged_headers, timeout=timeout  # type: ignore
                 )
             else:
                 req = self.client.build_request(
-                    "PUT", url, data=data, json=json, params=params, headers=headers  # type: ignore
+                    "PUT", url, data=data, json=json, params=params, headers=merged_headers  # type: ignore
                 )
             response = self.client.send(req, stream=stream)
             return response
@@ -865,13 +1046,16 @@ class HTTPHandler:
         stream: bool = False,
     ):
         try:
+            # Apply universal proxy transparency
+            merged_headers = self._merge_proxy_headers(headers)
+            
             if timeout is not None:
                 req = self.client.build_request(
-                    "DELETE", url, data=data, json=json, params=params, headers=headers, timeout=timeout  # type: ignore
+                    "DELETE", url, data=data, json=json, params=params, headers=merged_headers, timeout=timeout  # type: ignore
                 )
             else:
                 req = self.client.build_request(
-                    "DELETE", url, data=data, json=json, params=params, headers=headers  # type: ignore
+                    "DELETE", url, data=data, json=json, params=params, headers=merged_headers  # type: ignore
                 )
             response = self.client.send(req, stream=stream)
             response.raise_for_status()

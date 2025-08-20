@@ -183,3 +183,87 @@ def test_get_ssl_configuration_integration():
     # Verify it has basic SSL context properties
     assert ssl_context.protocol is not None
     assert ssl_context.verify_mode is not None
+
+
+# Proxy Transparency Tests
+from litellm.llms.custom_httpx.http_handler import (
+    build_proxy_headers,
+    AsyncHTTPHandler,
+)
+
+
+class TestProxyTransparency:
+    """Test proxy transparency functionality (User-Agent preservation and Via headers)"""
+    
+    def test_build_proxy_headers_with_original_user_agent(self):
+        """Test that original User-Agent is preserved and Via header is added"""
+        original_headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        
+        result = build_proxy_headers(original_headers)
+        
+        assert result["User-Agent"] == "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+        assert "Via" in result and "litellm" in result["Via"]
+
+    def test_build_proxy_headers_no_original_user_agent(self):
+        """Test default behavior when no original User-Agent exists"""
+        result = build_proxy_headers(None)
+        
+        assert result["User-Agent"].startswith("litellm/")
+        assert "Via" not in result
+
+    def test_extract_original_user_agent_case_insensitive(self):
+        """Test User-Agent extraction is case insensitive"""
+        handler = AsyncHTTPHandler()
+        test_cases = [
+            {"User-Agent": "TestApp/1.0"},
+            {"user-agent": "TestApp/1.0"},
+            {"USER-AGENT": "TestApp/1.0"},
+        ]
+        
+        for headers in test_cases:
+            result = handler._extract_original_user_agent(headers)
+            assert result == "TestApp/1.0"
+
+    def test_merge_proxy_headers_with_original_user_agent(self):
+        """Test universal header merging with original User-Agent"""
+        handler = AsyncHTTPHandler()
+        request_headers = {"User-Agent": "MyApp/1.0", "Authorization": "Bearer token"}
+        
+        result = handler._merge_proxy_headers(request_headers)
+        
+        assert result["User-Agent"] == "MyApp/1.0"
+        assert "Via" in result and "litellm" in result["Via"]
+        assert result["Authorization"] == "Bearer token"
+        # Should not have duplicate user-agent
+        user_agent_keys = [k for k in result.keys() if k.lower() == 'user-agent']
+        assert len(user_agent_keys) == 1
+
+    def test_merge_proxy_headers_no_original_user_agent(self):
+        """Test header merging when no original User-Agent"""
+        handler = AsyncHTTPHandler()
+        request_headers = {"Authorization": "Bearer token"}
+        
+        result = handler._merge_proxy_headers(request_headers)
+        
+        assert any(v.startswith("litellm/") for k, v in result.items() if k.lower() == 'user-agent')
+        assert "Via" not in result
+        assert result["Authorization"] == "Bearer token"
+
+    def test_merge_proxy_headers_litellm_user_agent_ignored(self):
+        """Test that LiteLLM's own User-Agent doesn't trigger proxy transparency"""
+        handler = AsyncHTTPHandler()
+        request_headers = {"User-Agent": "litellm/1.75.8"}
+        
+        result = handler._merge_proxy_headers(request_headers)
+        
+        # Should not add Via header since it's LiteLLM's own User-Agent
+        assert "Via" not in result
+
+    def test_http_handler_maintains_clean_defaults(self):
+        """Test that HTTP handlers maintain clean client defaults"""
+        handler = AsyncHTTPHandler()
+        
+        # Client should have simple default headers, proxy transparency happens per-request
+        client_headers = dict(handler.client.headers)
+        assert client_headers["user-agent"].startswith("litellm/")
+        assert "via" not in client_headers
